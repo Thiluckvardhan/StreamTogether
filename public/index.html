@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Synctube — Sync YouTube</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <div class="container">
+      <div class="card">
+        <h1>Synctube</h1>
+        <p class="small">Create a host room and share the code. Guests join from their phones and everything stays in sync.</p>
+        <div class="hr"></div>
+        <div class="row">
+          <div class="col-6">
+            <h3>Create Host Room</h3>
+            <button id="createBtn" class="primary">Create Room</button>
+            <p id="hostInfo" class="small"></p>
+          </div>
+          <div class="col-6">
+            <h3>Join as Guest</h3>
+            <label>Room Code</label>
+            <input id="joinCode" placeholder="ABC123" maxlength="6" />
+            <div style="height:8px"></div>
+            <button id="joinBtn">Join Room</button>
+            <p class="small" id="guestInfo"></p>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script src="/socket.io/socket.io.js"></script>
+    <script>
+      // Force WebSocket transport to reduce handshake/upgrade latency
+      const socket = io({ transports: ['websocket'], upgrade: false });
+
+      const createBtn = document.getElementById('createBtn');
+      const hostInfo = document.getElementById('hostInfo');
+      const joinCode = document.getElementById('joinCode');
+      const joinBtn = document.getElementById('joinBtn');
+      const guestInfo = document.getElementById('guestInfo');
+
+      createBtn.onclick = () => {
+        socket.emit('createRoom', {}, ({ room }) => {
+          const hostUrl = `${location.origin}/host.html?room=${room}`;
+          hostInfo.innerHTML = `Room: <span class="badge code">${room}</span> &nbsp; <a href="${hostUrl}">Open Host Console</a>`;
+        });
+      };
+
+      joinBtn.onclick = () => {
+        const code = joinCode.value.trim().toUpperCase();
+        if (!code) { guestInfo.textContent = 'Enter room code'; return; }
+        location.href = `/guest.html?room=${code}`;
+      };
+    </script>
+  </body>
+</html>

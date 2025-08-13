@@ -1,0 +1,219 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Synctube Host</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>Host Console</h1>
+      <p class="small">
+        Room: <span class="badge code" id="roomBadge">—</span>
+        &nbsp; <a id="shareLink" target="_blank">Guest link</a>
+      </p>
+
+      <div class="row">
+        <div class="col-12">
+          <label>YouTube Link or ID</label>
+          <input id="ytInput" placeholder="https://www.youtube.com/watch?v=dQw4w9WgXcQ" />
+        </div>
+        <div class="col-12">
+          <button id="loadBtn" class="primary">Load Video</button>
+          <button id="playBtn">Play</button>
+          <button id="pauseBtn">Pause</button>
+          <button id="seekBtn">Seek +10s</button>
+        </div>
+      </div>
+
+      <div class="hr"></div>
+      <div id="player" class="player"></div>
+      <p class="small" id="status"></p>
+
+      <div class="debug" id="debugHud"></div>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module">
+    import { extractVideoId } from './utils.js';
+
+    const params = new URLSearchParams(location.search);
+    let room = (params.get('room') || '').toUpperCase();
+
+    const roomBadge = document.getElementById('roomBadge');
+    const shareLink = document.getElementById('shareLink');
+    const statusEl = document.getElementById('status');
+    const ytInput = document.getElementById('ytInput');
+    const loadBtn = document.getElementById('loadBtn');
+    const playBtn = document.getElementById('playBtn');
+    const pauseBtn = document.getElementById('pauseBtn');
+    const seekBtn = document.getElementById('seekBtn');
+    const debugHud = document.getElementById('debugHud');
+
+    // Force WebSocket transport
+    const socket = io({ transports: ['websocket'], upgrade: false });
+    let player;
+
+    // Clock offset state
+    let serverOffset = 0; // ms; serverNow ≈ Date.now() + serverOffset
+    let rtt = 0;
+
+    function status(s){ statusEl.textContent = s; }
+    function updateShare() {
+      roomBadge.textContent = room || '—';
+      const link = `${location.origin}/guest.html?room=${room}`;
+      shareLink.href = link;
+      shareLink.textContent = link;
+    }
+
+    // NTP-lite offset sampling
+    function syncClockSample() {
+      const t0 = Date.now();
+      socket.emit('clockPing', {}, (serverTs) => {
+        const t3 = Date.now();
+        const sampleRtt = t3 - t0;
+        const offset = serverTs - (t0 + sampleRtt / 2);
+        rtt = rtt ? (0.7 * rtt + 0.3 * sampleRtt) : sampleRtt;
+        serverOffset = serverOffset ? (0.8 * serverOffset + 0.2 * offset) : offset;
+      });
+    }
+    setInterval(syncClockSample, 2000);
+    syncClockSample();
+
+    (function initRoom() {
+      if (!room) {
+        socket.emit('createRoom', {}, ({ room: code }) => {
+          room = code;
+          history.replaceState({}, '', `?room=${room}`);
+          updateShare();
+          socket.emit('joinRoom', { room, asHost: true }, () => status('Hosting room'));
+        });
+      } else {
+        updateShare();
+        socket.emit('joinRoom', { room, asHost: true }, (resp) => {
+          if (!resp?.ok) { status(resp?.error || 'Failed to host'); return; }
+          status('Hosting room');
+        });
+      }
+    })();
+
+    function loadYouTubeAPI(callback) {
+      const tag = document.createElement('script');
+      tag.src = "https://www.youtube.com/iframe_api";
+      document.head.appendChild(tag);
+      window.onYouTubeIframeAPIReady = callback;
+    }
+
+    // Heartbeat controls
+    let hb;
+    function emitSync() {
+      if (!player) return;
+      const vid = player.getVideoData()?.video_id || '';
+      if (!vid) return;
+      socket.emit('hostSync', {
+        videoId: vid,
+        state: player.getPlayerState(),
+        time: player.getCurrentTime(),
+        sentAt: Date.now()
+      });
+    }
+    function setHeartbeat(active) {
+      clearInterval(hb);
+      hb = setInterval(emitSync, active ? 500 : 1500);
+    }
+
+    // Debug HUD
+    function renderDebug() {
+      if (!player) { debugHud.textContent = 'player: —'; return; }
+      const id = player.getVideoData()?.video_id || '—';
+      const st = player.getPlayerState();
+      const t = player.getCurrentTime().toFixed(3);
+      let rate = 1;
+      try { rate = player.getPlaybackRate(); } catch {}
+      debugHud.innerHTML =
+`room: ${room}
+rtt: ${Math.round(rtt)} ms  offset: ${Math.round(serverOffset)} ms
+player: id=${id}  state=${st}  time=${t}s  rate=${rate}`;
+    }
+    setInterval(renderDebug, 250);
+
+    // Handle snapshot requests from server for new guests
+    socket.on('requestSnapshot', ({ to }) => {
+      if (!player) return;
+      socket.emit('snapshotFor', {
+        to,
+        videoId: player.getVideoData()?.video_id || '',
+        state: player.getPlayerState(),
+        time: player.getCurrentTime()
+      });
+    });
+
+    loadYouTubeAPI(() => {
+      player = new YT.Player('player', {
+        width: '640',
+        height: '360',
+        videoId: '',
+        playerVars: { autoplay: 0, controls: 1, playsinline: 1 },
+        events: { 
+          onReady: () => {
+            status('Player ready');
+            try { player.setPlaybackQuality('small'); } catch {}
+            setTimeout(() => { try { player.setPlaybackQuality('default'); } catch {} }, 1200);
+          },
+          onStateChange: (e) => {
+            // Emit immediately on meaningful transitions
+            const st = e.data;
+            if (st === YT.PlayerState.PLAYING) setHeartbeat(true);
+            if (st === YT.PlayerState.PAUSED) setHeartbeat(false);
+
+            // On cue/seek/etc., push a fresh authoritative sync
+            if (st === YT.PlayerState.CUED || st === YT.PlayerState.PAUSED || st === YT.PlayerState.PLAYING) {
+              emitSync();
+            }
+          }
+        }
+      });
+    });
+
+    loadBtn.onclick = () => {
+      const id = extractVideoId(ytInput.value.trim());
+      if (!id) { status('Invalid YouTube URL/ID'); return; }
+      player.cueVideoById(id); // only cue
+      emitSync(); // push immediately; guests will pre-cue with a near-target time
+    };
+
+    playBtn.onclick = () => {
+      const vid = player.getVideoData()?.video_id || '';
+      if (!vid) { status('Load a video first'); return; }
+      const targetTime = player.getCurrentTime();
+
+      // Ask server to schedule; server returns serverStartAt
+      socket.emit('playAt', { videoId: vid, time: targetTime }, ({ serverStartAt }) => {
+        const delay = serverStartAt - Date.now();
+        player.seekTo(targetTime, true);
+        setTimeout(() => player.playVideo(), Math.max(0, delay));
+        setHeartbeat(true);
+      });
+    };
+
+    pauseBtn.onclick = () => {
+      const time = player.getCurrentTime();
+      player.pauseVideo();
+      setHeartbeat(false);
+      socket.emit('pause', { time });
+      emitSync();
+    };
+
+    seekBtn.onclick = () => {
+      player.seekTo(player.getCurrentTime() + 10, true);
+      emitSync();
+    };
+
+    // Start with a conservative heartbeat (paused cadence)
+    setHeartbeat(false);
+  </script>
+</body>
+</html>

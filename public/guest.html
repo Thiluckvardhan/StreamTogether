@@ -1,0 +1,183 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Synctube Guest</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>Guest Player</h1>
+      <p class="small">Room: <span class="badge code" id="roomBadge">—</span></p>
+
+      <div class="row">
+        <div class="col-12">
+          <button id="joinBtn" class="primary">Tap to Join & Unmute</button>
+        </div>
+      </div>
+
+      <div class="hr"></div>
+      <div id="player" class="player"></div>
+      <p class="small" id="status"></p>
+
+      <div class="debug" id="debugHud"></div>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module">
+    import { computeTargetTime } from './utils.js';
+
+    const params = new URLSearchParams(location.search);
+    const room = (params.get('room') || '').toUpperCase();
+
+    const roomBadge = document.getElementById('roomBadge');
+    const joinBtn = document.getElementById('joinBtn');
+    const statusEl = document.getElementById('status');
+    const debugHud = document.getElementById('debugHud');
+    function status(s){ statusEl.textContent = s; }
+
+    roomBadge.textContent = room || '—';
+
+    // Force WebSocket transport
+    const socket = io({ transports: ['websocket'], upgrade: false });
+    let joined = false;
+    let player;
+    let apiReady = false;
+
+    // Clock sync
+    let serverOffset = 0; // ms; serverNow ≈ Date.now() + serverOffset
+    let rtt = 0;
+
+    function syncClockSample() {
+      const t0 = Date.now();
+      socket.emit('clockPing', {}, (serverTs) => {
+        const t3 = Date.now();
+        const sampleRtt = t3 - t0;
+        const offset = serverTs - (t0 + sampleRtt / 2);
+        rtt = rtt ? (0.7 * rtt + 0.3 * sampleRtt) : sampleRtt;
+        serverOffset = serverOffset ? (0.8 * serverOffset + 0.2 * offset) : offset;
+      });
+    }
+    setInterval(syncClockSample, 2000);
+    syncClockSample();
+
+    // Debug HUD
+    function renderDebug() {
+      if (!player) { debugHud.textContent = 'player: —'; return; }
+      const id = player.getVideoData()?.video_id || '—';
+      const st = player.getPlayerState();
+      const t = player.getCurrentTime().toFixed(3);
+      let rate = 1;
+      try { rate = player.getPlaybackRate(); } catch {}
+      debugHud.innerHTML =
+`room: ${room}
+rtt: ${Math.round(rtt)} ms  offset: ${Math.round(serverOffset)} ms
+player: id=${id}  state=${st}  time=${t}s  rate=${rate}`;
+    }
+    setInterval(renderDebug, 250);
+
+    function loadYouTubeAPI(callback) {
+      const tag = document.createElement('script');
+      tag.src = "https://www.youtube.com/iframe_api";
+      document.head.appendChild(tag);
+      window.onYouTubeIframeAPIReady = callback;
+    }
+
+    loadYouTubeAPI(() => {
+      apiReady = true;
+      player = new YT.Player('player', {
+        width: '640',
+        height: '360',
+        videoId: '',
+        playerVars: { autoplay: 0, controls: 1, playsinline: 1 },
+        events: { 
+          onReady: () => {
+            status('Player ready');
+            // quicker initial start
+            try { player.setPlaybackQuality('small'); } catch {}
+            setTimeout(() => { try { player.setPlaybackQuality('default'); } catch {} }, 1200);
+          } 
+        }
+      });
+    });
+
+    joinBtn.onclick = () => {
+      if (!apiReady) { status('Loading player…'); return; }
+      try { player.unMute(); } catch {}
+      try { player.playVideo(); player.pauseVideo(); } catch {}
+
+      socket.emit('joinRoom', { room, asHost: false }, (resp) => {
+        if (!resp?.ok) { status(resp?.error || 'Failed to join'); return; }
+        joined = true;
+        joinBtn.disabled = true;
+        joinBtn.textContent = 'Joined';
+
+        // Fast-path initial cue + state from server response
+        const s = resp.state;
+        if (s?.videoId) {
+          const now = Date.now();
+          const target = (s.lastKnownTime || 0) + Math.max(0, (now - s.lastUpdateTs) / 1000);
+          player.cueVideoById(s.videoId, target);
+          if (s.state === 1) player.playVideo(); else player.pauseVideo();
+        }
+
+        status('Joined. Waiting for host…');
+      });
+    };
+
+    // Gentle drift correction using playbackRate nudges
+    function smoothCatchUp(target) {
+      const drift = (player.getCurrentTime() - target);
+      if (Math.abs(drift) > 0.30) {
+        player.seekTo(target, true);
+        try { player.setPlaybackRate(1.0); } catch {}
+        return;
+      }
+      if (Math.abs(drift) > 0.08) {
+        const faster = drift < 0 ? 1.12 : 0.88;
+        try { player.setPlaybackRate(faster); } catch {}
+        setTimeout(() => { try { player.setPlaybackRate(1.0); } catch {} }, 1200);
+      } else {
+        try { player.setPlaybackRate(1.0); } catch {}
+      }
+    }
+
+    socket.on('sync', (msg) => {
+      if (!joined || !player) return;
+      if (!msg?.videoId) return;
+
+      const target = computeTargetTime(msg);
+      const currentId = player.getVideoData()?.video_id || '';
+      if (currentId !== msg.videoId) {
+        player.cueVideoById(msg.videoId, target);
+      } else {
+        smoothCatchUp(target);
+      }
+      if (msg.state === 1) player.playVideo();
+      else if (msg.state === 2) player.pauseVideo();
+    });
+
+    socket.on('playAt', ({ videoId, time, serverStartAt }) => {
+      // Ensure the correct video and time are queued
+      if (player.getVideoData()?.video_id !== videoId) {
+        player.cueVideoById(videoId, time);
+      } else {
+        player.seekTo(time, true);
+      }
+      const delay = serverStartAt - (Date.now() + serverOffset);
+      setTimeout(() => player.playVideo(), Math.max(0, delay));
+    });
+
+    socket.on('pause', ({ time }) => {
+      player.seekTo(time, true);
+      player.pauseVideo();
+      try { player.setPlaybackRate(1.0); } catch {}
+    });
+
+    socket.on('hostDisconnected', () => status('Host left. Waiting…'));
+  </script>
+</body>
+</html>
